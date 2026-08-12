@@ -22,6 +22,16 @@ const client = new OpenAI({
 });
 
 const MODEL = process.env.AALTO_MODEL || 'RedHatAI/gemma-4-31B-it-FP8-Dynamic';
+
+// ── Claude client, native tool-calling orchestrator (Phase 1) ────────────────
+// Anthropic exposes an OpenAI-compatible endpoint, so the same `openai`
+// package covers both providers — no new dependency, and the provider is a
+// config change (env vars), never a hardcoded model or base URL.
+const claudeClient = new OpenAI({
+  apiKey: process.env.ANTHROPIC_API_KEY,
+  baseURL: process.env.CLAUDE_BASE_URL || 'https://api.anthropic.com/v1/',
+});
+const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-haiku-4-5';
 const SCRIPTED_PROFILE_ID = 'scripted_emma';
 const SOFIA_PROFILE_ID = 'U005';
 const LUCA_SPENDING_ACCOUNT_ID = 'acc_001';
@@ -172,278 +182,9 @@ function enrichExpenseReviewData(data = {}, { messages = [] } = {}) {
   };
 }
 
-function getExpenseMonthlyRoom(cards = [], sessionState = {}) {
-  const expenseCard = cards.find(card => card.type === 'expense_review' && card.data);
-  const cardMonthlyRoom = Number(expenseCard?.data?.monthlyRoom);
-  if (Number.isFinite(cardMonthlyRoom) && cardMonthlyRoom > 0) return cardMonthlyRoom;
-
-  const stateMonthlyRoom = Number(sessionState?.lastExpenseReview?.monthlyRoom);
-  if (Number.isFinite(stateMonthlyRoom) && stateMonthlyRoom > 0) return stateMonthlyRoom;
-
-  return null;
-}
-
-function normalizeExpenseAmountMentions(message = '', cards = [], sessionState = {}) {
-  const monthlyRoom = getExpenseMonthlyRoom(cards, sessionState);
-  if (!Number.isFinite(monthlyRoom) || monthlyRoom <= 0) return message;
-
-  const replaceNearMonthlyRoom = (match, amount) => {
-    const shownAmount = Number(String(amount || '').replace(',', '.'));
-    if (!Number.isFinite(shownAmount) || Math.abs(shownAmount - monthlyRoom) > 2) {
-      return match;
-    }
-    return match.replace(String(amount), String(monthlyRoom));
-  };
-
-  return message
-    .replace(
-      /(?:€\s*(\d{1,5}(?:[.,]\d{1,2})?)|EUR\s*(\d{1,5}(?:[.,]\d{1,2})?)|(\d{1,5}(?:[.,]\d{1,2})?)\s*(?:euros?|EUR|€))/gi,
-      (match, euroAmount, eurAmount, wordAmount) => {
-        const amount = euroAmount || eurAmount || wordAmount;
-        const shownAmount = Number(String(amount || '').replace(',', '.'));
-        if (!Number.isFinite(shownAmount) || Math.abs(shownAmount - monthlyRoom) > 2) {
-          return match;
-        }
-        if (euroAmount) return `€${monthlyRoom}`;
-        if (eurAmount) return `EUR ${monthlyRoom}`;
-        if (/€\s*$/i.test(match)) return `${monthlyRoom}€`;
-        if (/EUR\s*$/i.test(match)) return `${monthlyRoom} EUR`;
-        return `${monthlyRoom} euros`;
-      }
-    )
-    .replace(
-      /\b(\d{1,5}(?:[.,]\d{1,2})?)\s*(?:\/\s*month|per month|a month|monthly)\b/gi,
-      replaceNearMonthlyRoom
-    );
-}
-
-function formatNoraParagraphs(message = '', cards = []) {
-  const text = String(message || '').trim();
-  if (!text || text.length < 150 || /\n\s*\n/.test(text)) return text;
-  if (cards.some(card => ['action_approval', 'banking_confirm'].includes(card?.type))) return text;
-  if (/\b(failed|error|something went wrong|unable to|couldn'?t)\b/i.test(text)) return text;
-
-  const transitionPatterns = [
-    /\s+(One possible path:)/i,
-    /\s+(I also added\b)/i,
-    /\s+(I added\b)/i,
-    /\s+(Want me to\b)/i,
-    /\s+(Would you like\b)/i,
-    /\s+(Next useful choice:)/i,
-    /\s+(The next useful step\b)/i,
-    /\s+(If you want\b)/i,
-  ];
-
-  for (const pattern of transitionPatterns) {
-    const match = pattern.exec(text);
-    if (!match || match.index < 60) continue;
-    const before = text.slice(0, match.index).trim();
-    const after = text.slice(match.index).trim();
-    if (before.length < 40 || after.length < 25) continue;
-    return `${before}\n\n${after}`;
-  }
-
-  const sentences = text.match(/[^.!?]+[.!?]+(?:["')\]]+)?|[^.!?]+$/g) || [];
-  if (sentences.length < 3) return text;
-
-  const first = sentences.slice(0, 2).join('').trim();
-  const rest = sentences.slice(2).join('').trim();
-  if (first.length < 60 || rest.length < 35) return text;
-  return `${first}\n\n${rest}`;
-}
-
-function addInvestmentBridgeMention(message = '', cards = []) {
-  const bridge = cards.find(card => card.type === 'expense_review')?.data?.investmentBridge;
-  if (!bridge?.futureFundsAmount || !bridge?.savingsAmount) return message;
-  if (/\b(fund|funds|invest|investment)\b/i.test(message)) return message;
-
-  const line = `One possible path: EUR ${bridge.savingsAmount} toward the goal, EUR ${bridge.futureFundsAmount} as a future fund habit once short-term money is protected.`;
-  return `${message || ''}\n\n${line}`.trim();
-}
-
-function buildAppliedLearningNotice(sessionState = {}, cards = [], messages = []) {
-  const alreadyShown = new Set(sessionState.appliedLearningShown || []);
-  if (alreadyShown.has('savings_first_funds')) return null;
-
-  const goalPlan = cards.find(card =>
-    card.type === 'goal_plan'
-    && Number(card.data?.investmentBridge?.futureFundsAmount || 0) > 0
-  );
-  if (!goalPlan) return null;
-
-  const recentText = textFromMessages(messages);
-  const hasEducationSignal =
-    Number(sessionState.educationCount || 0) > 0
-    || Number(sessionState.resourceCount || 0) > 0
-    || /\b(invest|investing|fund|funds|stock|stocks|risk|why funds|why not stocks)\b/i.test(recentText);
-  if (!hasEducationSignal) return null;
-
-  return {
-    concept: 'savings_first_funds',
-    line: 'Progress note: you used the savings-first idea in a real plan. Short-term money stays protected, and investing stays as the next habit.',
-    memoryUpdate: 'Customer applied savings-first logic by keeping goal money protected and treating funds as a future habit.',
-  };
-}
-
-function latestUserText(messages = []) {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === 'user') return String(messages[i].content || '');
-  }
-  return '';
-}
-
-function previousUserText(messages = []) {
-  let latestSeen = false;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role !== 'user') continue;
-    if (!latestSeen) {
-      latestSeen = true;
-      continue;
-    }
-    return String(messages[i].content || '');
-  }
-  return '';
-}
-
-function previousAssistantText(messages = []) {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (messages[i]?.role === 'assistant') return String(messages[i].content || '');
-  }
-  return '';
-}
-
-function deterministicDeferralFollowup(messages = []) {
-  const latest = latestUserText(messages).trim();
-  if (!/^(not yet|not now|maybe later|later|no thanks|no thank you|no)$/i.test(latest)) {
-    return null;
-  }
-
-  const previousAssistant = previousAssistantText(messages).toLowerCase();
-  const deferredResearch = /\b(research|look up|lookup|prices?|costs?|flights?|hotels?|daily budget)\b/i.test(previousAssistant);
-  if (!deferredResearch) return null;
-
-  return {
-    message: 'No problem — I’ll leave the price lookup parked. If you want to keep moving, we can either make a rough savings plan later or look for room in your spending first.',
-    suggestedReplies: ['Show my spending', 'Use a rough budget later', "I'm curious about investing"],
-    memoryUpdates: ['Customer deferred live price research for now.'],
-  };
-}
-
-function deterministicCapabilitiesReply(messages = []) {
-  const latest = latestUserText(messages).trim().toLowerCase();
-  if (!/\b(what else can you do|what can you do|what do you do|help me with|capabilities|features)\b/i.test(latest)) {
-    return null;
-  }
-
-  return {
-    message: [
-      'I can help with six useful things: review spending, build realistic savings goals, explain investing basics, look up real prices, check market or portfolio questions, and set up actions for you to confirm.',
-      'The easiest place to start is one real thing: saving more, planning a purchase or trip, or understanding investing without the jargon.',
-    ].join('\n\n'),
-    suggestedReplies: ['Review my spending', "I'm curious about investing", "I'm planning something"],
-    memoryUpdates: [],
-  };
-}
-
-function deterministicPlanningFollowup(messages = []) {
-  const latest = latestUserText(messages).trim();
-  const previous = previousUserText(messages).trim().toLowerCase();
-  if (!latest || previous !== "i'm planning something") return null;
-
-  if (/^(a\s+)?(trip|travel|holiday|vacation)$/i.test(latest)) {
-    return {
-      message: 'A trip works. Where are you thinking of going, and roughly when?',
-      suggestedReplies: ['Lisbon this summer', 'Japan next year', 'Not sure yet'],
-      memoryUpdates: ['Customer is thinking about planning a trip.'],
-    };
-  }
-
-  if (/^(a\s+)?(purchase|thing|item|product)$/i.test(latest)) {
-    return {
-      message: 'Got it. What are you thinking of buying? I can help turn it into a realistic budget.',
-      suggestedReplies: ['A laptop', 'A car', 'A phone'],
-      memoryUpdates: ['Customer is thinking about planning a purchase.'],
-    };
-  }
-
-  if (/^(a\s+)?(house|home|apartment|flat|deposit|house deposit|home deposit)$/i.test(latest)) {
-    return {
-      message: 'That is a bigger one. Are you thinking about a first deposit, moving costs, or comparing rent and buying?',
-      suggestedReplies: ['First deposit', 'Moving costs', 'Rent or buy?'],
-      memoryUpdates: ['Customer is thinking about a housing-related goal.'],
-    };
-  }
-
-  return null;
-}
-
-function isStarterPlanRequest(messages = []) {
-  const text = latestUserText(messages).trim();
-  if (!text) return false;
-  if (/\bplan\s+(?:for|towards?|to)\s+(?!that\b|this\b|it\b)[a-z0-9]/i.test(text)) {
-    return false;
-  }
-  return /\bbuild me a plan\b/i.test(text)
-    || /\b(?:build|make|create|draft|set up)\b[\s\S]{0,40}\b(?:starter\s+)?plan\b/i.test(text)
-    || /\b(?:use|turn)\s+(?:that|this|it)\s+(?:into\s+)?(?:a\s+)?plan\b/i.test(text)
-    || /\bthat split\b/i.test(text);
-}
-
-function monthYearAfter(monthsToAdd) {
-  const date = new Date();
-  date.setMonth(date.getMonth() + Math.max(1, Number(monthsToAdd || 1)));
-  return new Intl.DateTimeFormat('en-US', { month: 'short', year: 'numeric' }).format(date);
-}
-
-function pct(part, total) {
-  if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0) return 0;
-  return Math.round((part / total) * 100);
-}
-
-function buildStarterPlanFromExpenseReview(sessionState = {}) {
-  const review = sessionState.lastExpenseReview || {};
-  const monthlyRoom = Math.round(Number(review.monthlyRoom || review.investmentBridge?.monthlyRoom || 0));
-  if (!Number.isFinite(monthlyRoom) || monthlyRoom <= 0) return null;
-
-  const bridge = review.investmentBridge || {};
-  const futureFundsAmount = Math.max(0, Math.round(Number(bridge.futureFundsAmount || 0)));
-  const savingsAmount = Math.max(0, Math.round(Number(bridge.savingsAmount || (monthlyRoom - futureFundsAmount))));
-  const targetAmount = monthlyRoom >= 80 ? 3000 : Math.max(600, monthlyRoom * 12);
-  const monthsToGo = Math.max(6, Math.ceil(targetAmount / Math.max(monthlyRoom, 1)));
-  const deadline = monthYearAfter(monthsToGo);
-  const savingsPct = futureFundsAmount > 0 ? pct(savingsAmount, monthlyRoom) : 100;
-  const fundsPct = futureFundsAmount > 0 ? Math.max(0, 100 - savingsPct) : 0;
-
-  return enrichGoalPlanData({
-    label: futureFundsAmount > 0 ? 'Starter Savings & Funds' : 'Starter Savings Habit',
-    icon: futureFundsAmount > 0 ? 'piggy-bank' : 'shield',
-    targetAmount,
-    deadline,
-    monthsToGo,
-    monthlyTransfer: monthlyRoom,
-    feasibility: monthlyRoom >= 80 ? 'workable' : 'tight',
-    feasibilityNote: `Uses the EUR ${monthlyRoom}/month room from the spending review.`,
-    adjustmentSuggestion: monthlyRoom >= 80 ? null : 'Keep this as a small starter habit until more room appears.',
-    mix: futureFundsAmount > 0
-      ? `${savingsPct}% savings · ${fundsPct}% future funds`
-      : '100% savings deposit',
-    horizon: monthsToGo <= 18 ? 'short' : monthsToGo <= 48 ? 'medium' : 'long',
-    investmentBridge: futureFundsAmount > 0
-      ? {
-          monthlyRoom,
-          savingsAmount,
-          futureFundsAmount,
-          mode: bridge.mode || 'savings_first_with_funds_next',
-        }
-      : null,
-    trustNote: `Based on the EUR ${monthlyRoom}/month room identified in the spending review.`,
-    noraNote: 'Uses the room we just found instead of asking you to pick a separate profile goal.',
-  });
-}
-
 function isSofiaDetailedProfile(profile, demoMode = 'scripted_emma', profileId = '') {
   return demoMode === 'test_profile'
-    && (profileId === SOFIA_PROFILE_ID || profile?.userId === SOFIA_PROFILE_ID || profile?.firstName === 'Sofia');
+    && (profileId === SOFIA_PROFILE_ID || profile?.userId === SOFIA_PROFILE_ID);
 }
 
 function formatList(items = [], max = 5) {
@@ -878,9 +619,9 @@ function extractJson(raw) {
   try { return JSON.parse(s.slice(first, last + 1)); } catch { return null; }
 }
 
-async function llmJson({ system, messages, temperature = 0.5, maxTokens = 1024 }) {
-  const response = await client.chat.completions.create({
-    model: MODEL,
+async function llmJson({ system, messages, temperature = 0.5, maxTokens = 1024, llmClient = client, model = MODEL }) {
+  const response = await llmClient.chat.completions.create({
+    model,
     max_tokens: maxTokens,
     temperature,
     messages: [{ role: 'system', content: system }, ...messages],
@@ -895,7 +636,7 @@ const SUBAGENTS = {
   action_approval: ACTION_APPROVAL_SYSTEM,
 };
 
-async function runSubAgent(name, conversation, memory, customerContext = '') {
+async function runSubAgent(name, conversation, memory, customerContext = '', { llmClient = client, model = MODEL } = {}) {
   const system = SUBAGENTS[name];
   if (!system) return null;
   const memoryBlock = memory.length
@@ -907,11 +648,23 @@ async function runSubAgent(name, conversation, memory, customerContext = '') {
     ? `${system}\n\n${customerContext}${memoryBlock}\n\n${CATALOG_BLOCK}`
     : `${system}\n\n${customerContext}${memoryBlock}`;
 
-  const data = await llmJson({
-    system: fullSystem,
-    messages: conversation,
+  // Calls the client directly (not llmJson) so the raw text is available if
+  // JSON parsing fails — sub-agents sometimes ask a clarifying question in
+  // prose instead of committing to the required JSON schema (found via a
+  // real conversation test: "show me a safe example" produced a fully blank
+  // Nora turn, since the failed card silently swallowed the sub-agent's own
+  // question). Surfacing that text beats a blank reply.
+  const response = await llmClient.chat.completions.create({
+    model,
+    max_tokens: 1024,
     temperature: 0.4,
+    messages: [{ role: 'system', content: fullSystem }, ...conversation],
   });
+  const rawText = response.choices[0]?.message?.content || '';
+  const data = extractJson(rawText);
+  if (!data) {
+    return rawText.trim() ? { __textFallback: rawText.trim() } : null;
+  }
 
   // Education agent can return one of three kinds: lesson, resource (catalog pick),
   // or generated_resource (drafted on the spot). Reshape the latter two so the
@@ -948,6 +701,277 @@ async function runSubAgent(name, conversation, memory, customerContext = '') {
     }
   }
   return data;
+}
+
+// ── Native tool-calling orchestrator (Phase 1) ────────────────────────────────
+// Replaces the `{invoke:[...]}` JSON-blob-plus-regex-extraction pattern with
+// real function-calling: Claude decides which tool(s) to call via the native
+// `tools` API, we read `message.tool_calls` directly (no extractJson), and
+// each dispatched tool still uses the existing runSubAgent() card-building
+// call underneath, so card JSON stays byte-compatible with the React side.
+const ORCHESTRATOR_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'goal_plan',
+      description: 'Build a concrete savings or investing goal plan (target amount, deadline, monthly transfer) from what the customer has said. Call this when the customer wants a plan, has named a goal, or asks to turn a discussion into a real savings target.',
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'risk_lesson',
+      description: 'Short educational content — either an interactive lesson card or one recommended resource (article/video/podcast) on emergency funds, volatility, monthly saving, DCA, motivation, index funds, student loans, etc. Call when the customer asks about risk, funds, saving, borrowing, motivation, or any topic where a learning piece would help.',
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'action_approval',
+      description: 'Surface an explicit confirmation summary before anything moves. Call when the customer says they are ready, want to confirm, or accept a plan that was just shown.',
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'expense_review',
+      description: 'Review the customer\'s spending and find room to redirect toward savings. Call this when the customer asks about their spending, wants to find money to save, or asks what they could cut back on.',
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'trip_research',
+      description: 'Look up real current travel costs (flights, hotels, daily budget) for a specific trip using web search. Call this when the customer names a travel destination and wants real cost research, not a rough estimate.',
+      parameters: {
+        type: 'object',
+        properties: {
+          destination: { type: 'string', description: 'The most specific place mentioned, e.g. "Tokyo, Japan"' },
+          duration_days: { type: 'integer', description: 'Trip length in days, default 10 if not stated' },
+          travelers: { type: 'integer', description: 'Number of travelers, default 1 if not stated' },
+          month: { type: 'string', description: 'Preferred travel month, empty string if not stated' },
+          year: { type: 'integer', description: 'Preferred travel year if the customer stated one (e.g. "next June 2027" -> 2027). Omit if no year was mentioned — do not guess one.' },
+          origin: { type: 'string', description: 'Departure city, default "Helsinki"' },
+        },
+        required: ['destination'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'price_research',
+      description: 'Look up real current prices for a product, apartment, or car using web search. Call this when the customer wants real price research for something specific, not a travel trip.',
+      parameters: {
+        type: 'object',
+        properties: {
+          item: { type: 'string', description: 'Specific product or property description, including brand/model/size if mentioned' },
+          category: { type: 'string', enum: ['product', 'real_estate', 'car'], description: 'Default "product"' },
+          region: { type: 'string', description: 'Default "Finland" unless a different country or city is mentioned' },
+        },
+          required: ['item'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'investment',
+      description: 'Show investment data: the customer\'s portfolio, a market snapshot for a specific ticker, or beginner ETF examples. For reasoning questions that need judgment (e.g. "should I invest given my savings?"), call this with view "general" and Nora will answer directly using the customer\'s real financial data.',
+      parameters: {
+        type: 'object',
+        properties: {
+          view: { type: 'string', enum: ['portfolio', 'market_snapshot', 'etf_overview', 'general'], description: 'Which investment view to show' },
+          ticker: { type: 'string', description: 'Required when view is market_snapshot, e.g. "AAPL", "NVDA", "VWCE.DE", "BTC"' },
+          asset_type_filter: { type: 'string', description: 'Optional, only for view=portfolio, e.g. "etf" to show only ETF holdings' },
+        },
+        required: ['view'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'banking',
+      description: 'Execute real bank actions AND look up real bank account data: transfers, creating or managing savings goals in the bank, blocking/unblocking cards, applying for loans, saved contacts/payees, card details. Call this both when the customer wants to actually DO something with their money (send a transfer, move money, create a bank savings goal, manage a card) AND when they ask a lookup question this system has real data for, e.g. "what are my contacts", "who can I send money to", "what are my card details". Never answer those lookup questions yourself or claim you lack the data — always call this tool, it has real access. This is always safe to call: the banking system pauses and asks the customer to confirm before any write action executes, so nothing happens until they explicitly say yes. Do NOT call this for planning or analysis — that is goal_plan or expense_review.',
+      parameters: { type: 'object', properties: {}, required: [] },
+    },
+  },
+];
+
+// Two approaches were tried and rejected before this one, based on actual
+// test evidence, not assumption:
+//   1. A trailing text footer in message.content — Claude returns fully
+//      empty content whenever it also calls a card tool, so the footer
+//      never appeared.
+//   2. reply_metadata as an always-called tool alongside other tools — same
+//      failure: content stayed empty even on pure-conversation turns with
+//      no card tool involved, once reply_metadata was in the tools list at
+//      all. This cannibalized Nora's actual reply text, not just the footer.
+// This is the plan's third sanctioned option: a small second call. It costs
+// one extra request per turn, but is the only approach that leaves the
+// primary call's content text intact. It reuses extractJson, which is fine
+// here — this is a non-routing, gracefully-degradable call (empty arrays on
+// failure, never a broken conversation), the same category of extractJson
+// use the Phase 2+3 plan already scopes out as a separate concern from the
+// routing blob this migration targets.
+const REPLY_METADATA_SYSTEM = `Given the customer's latest message and Nora's reply, output ONLY valid JSON, no markdown:
+{
+  "suggested_replies": ["0-3 short chips a real person would tap next"],
+  "memory_updates": ["0-3 short factual one-sentence notes worth remembering about the customer, empty array if nothing new"]
+}`;
+
+async function generateReplyMetadata({ lastUserText, replyText, llmClient, model }) {
+  const data = await llmJson({
+    system: REPLY_METADATA_SYSTEM,
+    messages: [{ role: 'user', content: `Customer: ${lastUserText}\n\nNora's reply: ${replyText}` }],
+    temperature: 0.4,
+    maxTokens: 200,
+    llmClient,
+    model,
+  });
+  return {
+    suggestedReplies: Array.isArray(data?.suggested_replies) ? data.suggested_replies.slice(0, 3) : [],
+    memoryUpdates: Array.isArray(data?.memory_updates) ? data.memory_updates.slice(0, 3) : [],
+  };
+}
+
+// NORA_ORCHESTRATOR_SYSTEM ends with its own "OUTPUT FORMAT — respond with
+// ONLY valid JSON... invoke: [...]" instruction, written for the old
+// JSON-blob orchestrator. It cannot be edited (the old /api/nora/chat route
+// depends on that exact contract), so this override is appended after it
+// for chat-v2 only, to stop Claude falling back to that legacy format when
+// it decides not to call a tool.
+const TOOLCALL_FORMAT_OVERRIDE = `
+IGNORE the "OUTPUT FORMAT" JSON instructions above — those describe a legacy pattern this system no longer uses.
+Instead: write your reply to the customer as plain natural-language text, nothing else. Do not wrap it in JSON, markdown fences, or any envelope. To invoke a sub-agent, use the real tool-calling mechanism available to you — do not write an "invoke" field.
+
+DECIDING WHEN TO ACT VS ASK (demo predictability matters here):
+For research, planning, and review tools (goal_plan, expense_review, trip_research, price_research, investment) — if the request is directionally clear but missing a minor detail (exact date, exact travel month, precise amount), do NOT stop to ask a clarifying question. Make one reasonable, stated assumption and call the tool immediately. Example: "help me save for a trip to Tokyo" with no date given — assume a sensible default timeline (e.g. 10-12 months out), say so in one line, and call goal_plan or trip_research right away. The customer can always correct the assumption afterward; that costs less than a stalled turn.
+This does NOT apply to banking — money movement should keep confirming details before acting, since a wrong assumption there has real consequences. Keep asking before proposing any transfer, goal creation, or other write action if a required detail (recipient, amount) is genuinely missing.
+
+CONFIRMING A PLAN: when the customer accepts, confirms, or says something like "looks good" / "let's do it" / "confirm it" about a plan you already showed (goal_plan or otherwise), you MUST call the action_approval tool to produce the actual confirmation card. Do not narrate the confirmation yourself in plain text ("I'm setting up your goal...") without calling the tool — the customer needs the real confirmation summary, not a description of one.`;
+
+async function runToolCallingOrchestrator({ messages, customerContext, memory = [], threadId = 'default', spendingContext = null }) {
+  const memoryBlock = memory.length
+    ? `\n\n<memory>\n${memory.map(m => `- ${m}`).join('\n')}\n</memory>`
+    : '\n\n<memory>(none yet)</memory>';
+
+  const response = await claudeClient.chat.completions.create({
+    model: CLAUDE_MODEL,
+    max_tokens: 1024,
+    temperature: 0.7,
+    messages: [
+      { role: 'system', content: NORA_ORCHESTRATOR_SYSTEM + TOOLCALL_FORMAT_OVERRIDE + '\n\n' + customerContext + memoryBlock },
+      ...messages,
+    ],
+    tools: ORCHESTRATOR_TOOLS,
+    tool_choice: 'auto',
+  });
+
+  const message = response.choices[0]?.message;
+  const toolCalls = message?.tool_calls || [];
+
+  // Dedupe by tool name, keeping the first call's arguments, and cap at 2
+  // card-producing dispatches per turn (same ceiling the old orchestrator
+  // used).
+  const seen = new Set();
+  const dispatched = [];
+  for (const tc of toolCalls) {
+    const name = tc.function?.name;
+    if (!name || name === 'reply_metadata' || seen.has(name)) continue;
+    seen.add(name);
+    let args = {};
+    try { args = JSON.parse(tc.function?.arguments || '{}'); } catch { /* empty-arg tools send '{}' */ }
+    dispatched.push({ name, args });
+    if (dispatched.length >= 2) break;
+  }
+  const invoke = dispatched.map(d => d.name);
+
+  const cards = [];
+  let investmentMessageOverride = null;
+  let bankingMessageOverride = null;
+  let subAgentTextOverride = null;
+  if (dispatched.length) {
+    const lastUserText = [...messages].reverse().find(m => m.role === 'user')?.content || '';
+    const results = await Promise.all(
+      dispatched.map(async ({ name, args }) => {
+        if (name === 'trip_research') {
+          const data = await runTripResearchFromArgs(args, threadId);
+          if (data?.pending) return null; // proposed, not confirmed — no credit spent, no card yet
+          return { type: name, data: data || { error: 'Research unavailable' } };
+        }
+        if (name === 'price_research') {
+          const data = await runPriceResearchFromArgs(args, threadId);
+          if (data?.pending) return null;
+          return { type: name, data: data || { error: 'Research unavailable' } };
+        }
+        if (name === 'investment') {
+          const result = await runInvestmentFromArgs(args, threadId, lastUserText);
+          if (result.message) investmentMessageOverride = result.message;
+          return result.cards?.[0] || null;
+        }
+        if (name === 'banking') {
+          const result = await runBanking(messages, threadId);
+          if (result.message) bankingMessageOverride = result.message;
+          return result.cards?.[0] || null;
+        }
+        // When real Luca CSV data is available, expense_review should read it
+        // deterministically rather than ask an LLM sub-agent to reconstruct
+        // numbers from a text summary. This was the old route's behavior and
+        // was never ported to chat-v2 — found via a broad prompt sweep where
+        // expense_review occasionally dispatched with no card (the LLM sub-agent
+        // failing to produce valid JSON), something that can't happen here
+        // since there's no JSON generation step at all.
+        if (name === 'expense_review' && spendingContext?.source === 'luca_csv') {
+          return { type: name, data: buildLucaExpenseReviewData(spendingContext.summary, { messages }) };
+        }
+        const data = await runSubAgent(name, messages, memory, customerContext, { llmClient: claudeClient, model: CLAUDE_MODEL });
+        if (!data) return null;
+        if (data.__textFallback) {
+          subAgentTextOverride = data.__textFallback;
+          return null;
+        }
+        if (name === 'goal_plan') return { type: name, data: enrichGoalPlanData(data) };
+        if (name === 'expense_review') return { type: name, data: enrichExpenseReviewData(data, { messages }) };
+        if (name === 'action_approval') return { type: name, data: enrichActionApprovalData(data) };
+        // risk_lesson can return either kind="lesson" or kind="resource" (a
+        // catalog pick). The resource case renders as a distinct card type
+        // so the frontend shows a resource preview chip, not a lesson card.
+        if (name === 'risk_lesson' && data.kind === 'resource') {
+          return { type: 'resource_link', data };
+        }
+        return { type: name, data };
+      })
+    );
+    for (const r of results) if (r) cards.push(r);
+  }
+
+  // subAgentTextOverride is the last resort: only used when the orchestrator's
+  // own message.content was empty too (it called a tool and wrote nothing),
+  // so without this a failed card would leave the turn fully blank.
+  const finalMessage = ensureCardMentions(bankingMessageOverride || investmentMessageOverride || message?.content || subAgentTextOverride || '', cards);
+  const lastUserText = [...messages].reverse().find(m => m.role === 'user')?.content || '';
+  const { suggestedReplies, memoryUpdates } = await generateReplyMetadata({
+    lastUserText,
+    replyText: finalMessage,
+    llmClient: claudeClient,
+    model: CLAUDE_MODEL,
+  });
+
+  return {
+    message: finalMessage,
+    cards,
+    suggestedReplies,
+    memoryUpdates,
+    invokedAgents: invoke,
+    toolCalls, // raw, for verification/logging
+    finishReason: response.choices[0]?.finish_reason,
+  };
 }
 
 // ── Trip research (calls Luca microservice) ──────────────────────────────────
@@ -1000,6 +1024,94 @@ async function runTripResearch(conversation) {
     return await res.json();
   } catch (err) {
     return { destination: params.destination, error: `Could not reach research service: ${err.message}` };
+  }
+}
+
+// Tool-calling variant: the model fills these fields directly as tool_call
+// arguments, so there is no separate extraction LLM call (Phase 2 finding —
+// this is what tool-calling actually removes, not just the routing decision).
+// Guards Firecrawl-backed research (trip_research, price_research) behind a
+// real confirmation, not just the model's own offer-sounding text. Found
+// live: the orchestrator sometimes writes "Want me to research that?" AND
+// dispatches the tool in the same turn, spending a real search credit before
+// anyone actually said yes. The model's text and its tool call aren't
+// coordinated, so the fix can't live in the wording — it has to gate the
+// real network call itself. First dispatch for a given request (per thread)
+// only proposes and costs nothing; the SAME request dispatched again (which
+// happens naturally once the customer confirms) is what actually spends a
+// credit. Mirrors the pendingBankingThreads pattern below, simpler since
+// there's no LangGraph state to resume, just an in-memory offered-once flag.
+const pendingResearchOffers = new Map(); // threadId -> Set of offered request signatures
+
+function researchAlreadyOffered(threadId, signature) {
+  const offered = pendingResearchOffers.get(threadId);
+  if (offered?.has(signature)) {
+    offered.delete(signature); // consumed — next identical request spends a credit again if asked
+    return true;
+  }
+  if (!offered) pendingResearchOffers.set(threadId, new Set());
+  pendingResearchOffers.get(threadId).add(signature);
+  return false;
+}
+
+async function runTripResearchFromArgs(args = {}, threadId = 'default') {
+  const destination = args.destination || '';
+  if (!destination) {
+    return { destination: 'unknown', error: 'Could not determine the destination from the conversation.' };
+  }
+  const signature = `trip:${destination}|${args.duration_days || 10}|${args.month || ''}|${args.year || ''}|${args.origin || 'Helsinki'}`;
+  if (!researchAlreadyOffered(threadId, signature)) {
+    return { destination, pending: true };
+  }
+  try {
+    const res = await fetch(`${LUCA_URL}/research`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        destination,
+        duration_days: args.duration_days || 10,
+        travelers: args.travelers || 1,
+        month: args.month || '',
+        year: args.year || null,
+        origin: args.origin || 'Helsinki',
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { destination, error: `Research service returned ${res.status}: ${errText.slice(0, 200)}` };
+    }
+    return await res.json();
+  } catch (err) {
+    return { destination, error: `Could not reach research service: ${err.message}` };
+  }
+}
+
+async function runPriceResearchFromArgs(args = {}, threadId = 'default') {
+  const item = args.item || '';
+  if (!item) {
+    return { item: 'unknown', error: 'Could not determine what to research from the conversation.' };
+  }
+  const signature = `price:${item}|${args.category || 'product'}|${args.region || 'Finland'}`;
+  if (!researchAlreadyOffered(threadId, signature)) {
+    return { item, pending: true };
+  }
+  try {
+    const res = await fetch(`${LUCA_URL}/price-research`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        item,
+        category: args.category || 'product',
+        region: args.region || 'Finland',
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      return { item, error: `Research service returned ${res.status}: ${errText.slice(0, 200)}` };
+    }
+    return await res.json();
+  } catch (err) {
+    return { item, error: `Could not reach research service: ${err.message}` };
   }
 }
 
@@ -1087,6 +1199,47 @@ async function fetchMarketSnapshot(ticker) {
   );
 }
 
+// ── Sofia identity resolution (CSV is the single source of truth) ────────────
+// Sofia's name, city, and age must come from Luca's profile.csv, not from a
+// hardcoded JS literal — see luca/data/profile.csv (Sofia Mäkinen, Helsinki,
+// DOB 1995-03-14). The synthetic JSON's former "U005 Sofia" entry has been
+// renamed to remove the collision; this function is what actually supplies
+// the real Sofia's identity to the UI and prompts.
+function ageFromDob(dob) {
+  if (!dob) return null;
+  const birth = new Date(dob);
+  if (Number.isNaN(birth.getTime())) return null;
+  const today = new Date();
+  let age = today.getFullYear() - birth.getFullYear();
+  const hasHadBirthdayThisYear =
+    today.getMonth() > birth.getMonth() ||
+    (today.getMonth() === birth.getMonth() && today.getDate() >= birth.getDate());
+  if (!hasHadBirthdayThisYear) age -= 1;
+  return age;
+}
+
+async function fetchLucaProfile() {
+  return callLucaApi('/profile', {}, 'GET');
+}
+
+async function resolveSofiaIdentity(profile, demoMode, profileId) {
+  if (!isSofiaDetailedProfile(profile, demoMode, profileId)) return profile;
+  try {
+    const csvProfile = await fetchLucaProfile();
+    return {
+      ...profile,
+      fullName: `${csvProfile.first_name} ${csvProfile.last_name}`,
+      firstName: csvProfile.first_name,
+      city: csvProfile.city,
+      age: ageFromDob(csvProfile.date_of_birth),
+      savingsGoal: null, // real goals come from Luca's goals.csv, not a static label
+    };
+  } catch (err) {
+    console.warn(`Luca profile unavailable, falling back to synthetic identity: ${err.message}`);
+    return profile;
+  }
+}
+
 async function buildSpendingContext(profile, demoMode, profileId) {
   if (!isSofiaDetailedProfile(profile, demoMode, profileId)) {
     return { source: 'synthetic_profile', summary: null, block: '' };
@@ -1110,12 +1263,32 @@ async function buildSpendingContext(profile, demoMode, profileId) {
   }
 }
 
+// Guards against stale-interrupt shadowing: if a thread is already suspended
+// at a banking confirmation and a second, different banking request arrives
+// on the same threadId, Luca's LangGraph checkpointer silently ignores the
+// new message and re-surfaces the OLD pending action — Claude's own reply
+// text describes the new request, but the card underneath still shows and
+// would execute the old one on "yes". This was found during the Phase 2
+// banking port (see plans/nora-phase-2-3-tool-migration_2026-07-07.md) and
+// reproduces on the pre-migration code path too. Tracked in-memory only —
+// resets on server restart, which is fine for a single-process demo.
+const pendingBankingThreads = new Map(); // threadId -> pending_confirmation message text
+
 async function runBanking(messages, threadId) {
   const lastUser = [...messages].reverse().find(m => m.role === 'user');
   if (!lastUser) return { message: '', cards: [] };
+
+  if (pendingBankingThreads.has(threadId)) {
+    return {
+      message: 'You still have a pending action waiting on your confirmation below — resolve that one first.',
+      cards: [{ type: 'banking_confirm', data: { message: pendingBankingThreads.get(threadId), threadId } }],
+    };
+  }
+
   try {
     const data = await callLucaApi('/chat', { message: lastUser.content, thread_id: threadId });
     if (data.pending_confirmation) {
+      pendingBankingThreads.set(threadId, data.pending_confirmation.message);
       return {
         message: '',
         cards: [{ type: 'banking_confirm', data: { message: data.pending_confirmation.message, threadId } }],
@@ -1127,60 +1300,38 @@ async function runBanking(messages, threadId) {
   }
 }
 
-async function runInvestment(messages, threadId) {
-  const lastUser = [...messages].reverse().find(m => m.role === 'user');
-  if (!lastUser) return { message: '' };
-  const text = lastUser.content || '';
-  const lower = text.toLowerCase();
-
+// Tool-calling variant: the model picks a `view` directly instead of the
+// regex ladder in runInvestment() guessing intent from raw text. Falls back
+// to Luca's free-text /chat for reasoning questions ("should I invest in
+// NVDA given my savings?") that don't map to a single structured view.
+async function runInvestmentFromArgs(args = {}, threadId = 'default', lastUserText = '') {
+  const view = args.view || 'general';
   try {
-    if (/\bmy\b[\s\S]{0,30}\betfs?\b/i.test(text)
-        || /\betfs?\b[\s\S]{0,30}\b(?:own|hold|holding|portfolio|mine)\b/i.test(text)) {
-      const data = filterPortfolioByAssetType(await fetchPortfolioSummary(), 'etf');
-      return {
-        message: data.positions.length
-          ? 'Here is the ETF part of your portfolio. I would treat this as a check-in on diversification, not a signal to buy more.'
-          : 'I do not see any ETF holdings in the demo portfolio yet. I can show beginner ETF examples instead.',
-        cards: data.positions.length ? [{ type: 'portfolio_summary', data }] : [{ type: 'etf_overview', data: buildEtfOverview() }],
-      };
+    if (view === 'portfolio') {
+      const raw = await fetchPortfolioSummary();
+      const data = args.asset_type_filter ? filterPortfolioByAssetType(raw, args.asset_type_filter) : raw;
+      if (args.asset_type_filter && !data.positions.length) {
+        return { message: `No ${args.asset_type_filter} holdings found. Here are beginner examples instead.`, cards: [{ type: 'etf_overview', data: buildEtfOverview() }] };
+      }
+      return { message: data.noraSummary || 'Here is the portfolio check-in.', cards: [{ type: 'portfolio_summary', data }] };
     }
-
-    if (/\b(etfs?|index funds?|fund examples?|show me funds|show me etfs?)\b/i.test(text)
-        && !/\b(price|performing|trading|worth|portfolio|holdings?)\b/i.test(text)) {
+    if (view === 'etf_overview') {
       const data = buildEtfOverview();
-      return {
-        message: data.noraSummary,
-        cards: [{ type: 'etf_overview', data }],
-      };
+      return { message: data.noraSummary, cards: [{ type: 'etf_overview', data }] };
     }
-
-    if (/\b(portfolio|investments?|holdings?)\b/i.test(text) && !/\b(apple|aapl|nvidia|nvda|vwce|bitcoin|btc|price)\b/i.test(text)) {
-      const data = await fetchPortfolioSummary();
-      return {
-        message: data.noraSummary || 'Here is the clean portfolio check-in.',
-        cards: [{ type: 'portfolio_summary', data }],
-      };
-    }
-
-    const tickerMatch = text.match(/\b(AAPL|NVDA|VWCE(?:\.DE)?|BTC|BITCOIN)\b/i)
-      || (lower.includes('apple') ? ['apple', 'AAPL'] : null)
-      || (lower.includes('nvidia') ? ['nvidia', 'NVDA'] : null);
-    if (tickerMatch && /\b(price|stock|performing|trading|worth|bitcoin|btc|apple|nvidia|vwce)\b/i.test(text)) {
-      const data = await fetchMarketSnapshot(tickerMatch[1]);
-      return {
-        message: data.noraSummary || 'Here is the market snapshot.',
-        cards: [{ type: 'market_snapshot', data }],
-      };
+    if (view === 'market_snapshot' && args.ticker) {
+      const data = await fetchMarketSnapshot(args.ticker);
+      return { message: data.noraSummary || 'Here is the market snapshot.', cards: [{ type: 'market_snapshot', data }] };
     }
   } catch (err) {
-    console.warn(`Deterministic investment summary unavailable, falling back to Luca chat: ${err.message}`);
+    console.warn(`Investment view unavailable, falling back to Luca chat: ${err.message}`);
   }
 
   try {
-    const data = await callLucaApi('/chat', { message: lastUser.content, thread_id: threadId });
-    return { message: cleanInvestmentFallbackText(data.message || '') };
+    const data = await callLucaApi('/chat', { message: lastUserText, thread_id: threadId });
+    return { message: cleanInvestmentFallbackText(data.message || ''), cards: [] };
   } catch (err) {
-    return { message: `Investment service unavailable: ${err.message}` };
+    return { message: `Investment service unavailable: ${err.message}`, cards: [] };
   }
 }
 
@@ -1257,101 +1408,48 @@ function cleanInvestmentFallbackText(message = '') {
     .trim();
 }
 
-// ── Main chat endpoint ──────────────────────────────────────────────────────
-// POST /api/nora/chat
-// Body: { messages: [{role, content}], memory: [string] }
-// Returns: {
-//   message: "Nora's text reply",
-//   cards: [{ type: 'goal_plan'|'expense_review'|'risk_lesson'|'action_approval', data: {...} }],
-//   suggestedReplies: [string],
-//   memoryUpdates: [string],
-//   invokedAgents: [string]   // for the agent tags in the UI
-// }
-app.post('/api/nora/chat', async (req, res) => {
-  const { messages = [], memory = [], sessionState = {}, demoMode = 'scripted_emma', profileId } = req.body;
+// The original /api/nora/chat route (deterministic JSON-blob orchestrator)
+// was retired here during the Phase 2+3 migration — see
+// plans/nora-phase-2-3-tool-migration_2026-07-07.md. It depended on ten
+// handler functions (deterministicCapabilitiesReply, deterministicDeferralFollowup,
+// deterministicPlanningFollowup, isStarterPlanRequest, buildStarterPlanFromExpenseReview,
+// addInvestmentBridgeMention, normalizeExpenseAmountMentions, formatNoraParagraphs,
+// runInvestment's regex ladder, and buildAppliedLearningNotice), all deleted
+// alongside it since nothing else referenced them — /api/nora/chat-v2's tool-calling
+// orchestrator (below) replaces this route entirely and is the only chat path now.
+// This route could not be kept side-by-side as a rollback target: it directly
+// called those ten functions, and the plan's goal condition required them deleted.
+// It was also already non-functional in this environment (the Aalto gateway
+// key returns 401), so nothing demo-relevant was given up by retiring it.
+
+// ── Chat v2: native tool-calling orchestrator (Phase 1) ───────────────────────
+// Separate route so the existing /api/nora/chat demo path is untouched.
+// Body: { messages: [{role, content}], memory: [string], demoMode, profileId }
+app.post('/api/nora/chat-v2', async (req, res) => {
+  const { messages = [], memory = [], sessionState = {}, demoMode = 'test_profile', profileId = SOFIA_PROFILE_ID } = req.body;
   if (!messages.length) return res.status(400).json({ error: 'messages required' });
 
   try {
-    const profile = getDemoProfile({ demoMode, profileId });
+    const rawProfile = getDemoProfile({ demoMode, profileId });
+    const profile = await resolveSofiaIdentity(rawProfile, demoMode, profileId);
     const spendingContext = await buildSpendingContext(profile, demoMode, profileId);
     const customerContext = buildCustomerContext(profile, demoMode, spendingContext);
+    const threadId = sessionState.threadId || 'default';
 
-    const capabilitiesReply = deterministicCapabilitiesReply(messages);
-    if (capabilitiesReply) {
-      return res.json({
-        message: capabilitiesReply.message,
-        cards: [],
-        suggestedReplies: capabilitiesReply.suggestedReplies,
-        memoryUpdates: capabilitiesReply.memoryUpdates,
-        invokedAgents: [],
-      });
-    }
-
-    const deferralFollowup = deterministicDeferralFollowup(messages);
-    if (deferralFollowup) {
-      return res.json({
-        message: deferralFollowup.message,
-        cards: [],
-        suggestedReplies: deferralFollowup.suggestedReplies,
-        memoryUpdates: deferralFollowup.memoryUpdates,
-        invokedAgents: [],
-      });
-    }
-
-    const planningFollowup = deterministicPlanningFollowup(messages);
-    if (planningFollowup) {
-      return res.json({
-        message: planningFollowup.message,
-        cards: [],
-        suggestedReplies: planningFollowup.suggestedReplies,
-        memoryUpdates: planningFollowup.memoryUpdates,
-        invokedAgents: [],
-      });
-    }
-
-    const starterPlan = isStarterPlanRequest(messages)
-      ? buildStarterPlanFromExpenseReview(sessionState)
-      : null;
-    if (starterPlan) {
-      const monthlyRoom = starterPlan.monthlyTransfer;
-      const hasFundsSplit = starterPlan.investmentBridge?.futureFundsAmount > 0;
-      const message = hasFundsSplit
-        ? `Yes — I’ll use the EUR ${monthlyRoom}/month room we just found and turn it into a starter plan: most toward savings, a smaller future fund habit for later.`
-        : `Yes — I’ll use the EUR ${monthlyRoom}/month room we just found and turn it into a starter savings plan.`;
-      const cards = [{ type: 'goal_plan', data: starterPlan }];
-      const appliedLearning = buildAppliedLearningNotice(sessionState, cards, messages);
-      const finalMessage = appliedLearning
-        ? `${message}\n\n${appliedLearning.line}`
-        : message;
-      const memoryUpdates = [
-        `Customer asked Nora to build a starter plan from the latest spending review room of EUR ${monthlyRoom}/month.`,
-        ...(appliedLearning ? [appliedLearning.memoryUpdate] : []),
-      ];
-      return res.json({
-        message: ensureCardMentions(finalMessage, cards),
-        cards,
-        suggestedReplies: ['Looks good, let’s go', 'Make it gentler', 'Why funds later?'],
-        memoryUpdates,
-        appliedLearning: appliedLearning ? { concept: appliedLearning.concept } : null,
-        invokedAgents: ['goal_plan'],
-      });
-    }
-
-    const memoryBlock = memory.length
-      ? `\n\n<memory>\n${memory.map(m => `- ${m}`).join('\n')}\n</memory>`
-      : '\n\n<memory>(none yet)</memory>';
-
-    // Explicit state for the orchestrator: what cards have already been shown
-    // and whether the user has confirmed the plan. Prevents re-invocation loops.
+    // Anti-loop guard, ported back from the old route (removed along with it
+    // in the Phase 2+3 cutover, then restored here after being flagged as a
+    // real regression risk — see plans/nora-phase-2-3-tool-migration_2026-07-07.md).
+    // Without this, nothing stops the model from re-invoking a tool it already
+    // showed a card for earlier in the same conversation.
     const stateLines = [];
     if (sessionState.invokedSoFar?.length) {
       stateLines.push(`Sub-agents already invoked this session: ${sessionState.invokedSoFar.join(', ')}.`);
-      stateLines.push(`Do NOT invoke an agent again unless ${profile.firstName} explicitly asks for an update or makes a substantively new request.`);
+      stateLines.push(`Do NOT invoke an agent again unless ${profile.firstName} explicitly asks for an update or makes a substantively new request. A rephrasing of the same ask ("find room in my spending" right after "I want to save more") is still the SAME request — answer from what you already showed instead of calling the tool again. Only re-invoke on a real signal: the word "again"/"refresh"/"update", or a genuinely different amount, category, or goal. If unsure, treat it as the same request.`);
     } else {
       stateLines.push('No sub-agents have been invoked yet.');
     }
     if (sessionState.confirmed) {
-      stateLines.push(`${profile.firstName} has already CONFIRMED the plan. Do NOT invoke "action_approval" again. Celebrate, check in, or answer follow-ups.`);
+      stateLines.push(`${profile.firstName} has already CONFIRMED the plan this session. Do NOT invoke "action_approval" again for ANY reason — not for a re-confirmation, not because they said "confirm" again, not because a new card appeared afterward. The confirmation already happened; a second one is a repeat, not a fresh action. Celebrate, check in, or answer follow-ups in plain text instead.`);
     }
     if (sessionState.lastExpenseReview?.monthlyRoom) {
       stateLines.push(`Last displayed spending review room to redirect: EUR ${sessionState.lastExpenseReview.monthlyRoom}/month. If referencing that amount, use exactly this number.`);
@@ -1360,112 +1458,31 @@ app.post('/api/nora/chat', async (req, res) => {
         stateLines.push(`Last displayed spending path: EUR ${bridge.savingsAmount || 0}/month toward savings and EUR ${bridge.futureFundsAmount || 0}/month as a future fund habit. If the customer asks to build a plan, use this path instead of asking them to pick a profile goal.`);
       }
     }
+    if (sessionState.lastGoalPlan?.label) {
+      const gp = sessionState.lastGoalPlan;
+      stateLines.push(`Last displayed goal plan card: "${gp.label}", target EUR ${gp.targetAmount} by ${gp.deadline}, monthly transfer EUR ${gp.monthlyTransfer}/month. If action_approval or anything else references this plan, it MUST use exactly these numbers — do not recompute or invent different ones.`);
+    }
     if (sessionState.educationCount || sessionState.resourceCount) {
       stateLines.push(`Education shown this session: ${Number(sessionState.educationCount || 0)} learning cards and ${Number(sessionState.resourceCount || 0)} resources.`);
       stateLines.push('Use education/resource cards only when they fit the current topic; otherwise use a short optional learning nudge.');
     }
     const stateBlock = `\n\n<session_state>\n${stateLines.join('\n')}\n</session_state>`;
 
+    // Also restores continuity of the active topic across turns, so the
+    // model doesn't fall back to the profile's generic default goal once a
+    // real one has been established in conversation.
     const activeContextBlock = synthesizeActiveContext(messages, memory, profile);
 
-    const orchestration = await llmJson({
-      system: NORA_ORCHESTRATOR_SYSTEM + '\n\n' + customerContext + memoryBlock + stateBlock + activeContextBlock,
+    const result = await runToolCallingOrchestrator({
       messages,
-      temperature: 0.7,
-      maxTokens: 512,
+      customerContext: customerContext + stateBlock + activeContextBlock,
+      memory,
+      threadId,
+      spendingContext,
     });
-
-    if (!orchestration) {
-      return res.json({
-        message: "Sorry — I lost my train of thought for a second. Could you say that again?",
-        cards: [], suggestedReplies: [], memoryUpdates: [], invokedAgents: [],
-      });
-    }
-
-    const invoke = Array.isArray(orchestration.invoke) ? orchestration.invoke.slice(0, 2) : [];
-
-    // Step 2 — run requested sub-agents in parallel
-    const cards = [];
-    const threadId = sessionState.threadId || 'default';
-    let lucaTextOverride = null; // banking/investment replace orchestrator message with their own
-
-    if (invoke.length) {
-      const results = await Promise.all(
-        invoke.map(async name => {
-          // trip_research + price_research call Luca's research microservice
-          if (name === 'trip_research') {
-            const data = await runTripResearch(messages);
-            return { type: 'trip_research', data: data || { error: 'Research unavailable' } };
-          }
-          if (name === 'price_research') {
-            const data = await runPriceResearch(messages);
-            return { type: 'price_research', data: data || { error: 'Research unavailable' } };
-          }
-          // banking + investment call Luca's full agent API
-          if (name === 'banking') {
-            const result = await runBanking(messages, threadId);
-            if (result.message) lucaTextOverride = result.message;
-            if (result.cards?.length) return result.cards[0]; // banking_confirm card
-            return null;
-          }
-          if (name === 'investment') {
-            const result = await runInvestment(messages, threadId);
-            if (result.message) lucaTextOverride = result.message;
-            if (result.cards?.length) return result.cards[0];
-            return null;
-          }
-          if (name === 'expense_review' && spendingContext?.source === 'luca_csv') {
-            return {
-              type: name,
-              data: buildLucaExpenseReviewData(spendingContext.summary, { messages }),
-            };
-          }
-          const data = await runSubAgent(name, messages, memory, customerContext);
-          if (!data) return null;
-          if (name === 'goal_plan') {
-            return { type: name, data: enrichGoalPlanData(data) };
-          }
-          if (name === 'action_approval') {
-            return { type: name, data: enrichActionApprovalData(data) };
-          }
-          // The education sub-agent can return EITHER kind="lesson" or kind="resource".
-          // Reshape kind="resource" into a distinct card type so the frontend can
-          // render a resource preview chip instead of the lesson card.
-          if (name === 'risk_lesson' && data.kind === 'resource') {
-            return { type: 'resource_link', data };
-          }
-          if (name === 'expense_review') {
-            return { type: name, data: enrichExpenseReviewData(data, { messages }) };
-          }
-          return { type: name, data };
-        })
-      );
-      for (const r of results) if (r) cards.push(r);
-    }
-
-    // Banking/investment return their own text; use it if the orchestrator only wrote a generic intro
-    const rawMessage = lucaTextOverride || orchestration.message || '';
-    const mentionedMessage = addInvestmentBridgeMention(ensureCardMentions(rawMessage, cards), cards);
-    const appliedLearning = buildAppliedLearningNotice(sessionState, cards, messages);
-    const learningMessage = appliedLearning
-      ? `${mentionedMessage}\n\n${appliedLearning.line}`
-      : mentionedMessage;
-    const normalizedMessage = normalizeExpenseAmountMentions(learningMessage, cards, sessionState);
-    const memoryUpdates = [
-      ...(orchestration.memory_updates || []),
-      ...(appliedLearning ? [appliedLearning.memoryUpdate] : []),
-    ];
-
-    res.json({
-      message: formatNoraParagraphs(normalizedMessage, cards),
-      cards,
-      suggestedReplies: orchestration.suggested_replies || [],
-      memoryUpdates,
-      appliedLearning: appliedLearning ? { concept: appliedLearning.concept } : null,
-      invokedAgents: invoke,
-    });
+    res.json(result);
   } catch (err) {
-    console.error('Nora chat error:', err.message);
+    console.error('Nora chat-v2 error:', err.message, err.cause || '', err.status || '');
     res.status(500).json({ error: err.message });
   }
 });
@@ -1473,7 +1490,8 @@ app.post('/api/nora/chat', async (req, res) => {
 // ── First reply ─────────────────────────────────────────────────────────────
 app.post('/api/nora/first-reply', async (req, res) => {
   const { demoMode = 'scripted_emma', profileId, firstReplyMode = 'hardcoded' } = req.body || {};
-  const profile = getDemoProfile({ demoMode, profileId });
+  const rawProfile = getDemoProfile({ demoMode, profileId });
+  const profile = await resolveSofiaIdentity(rawProfile, demoMode, profileId);
 
   if (firstReplyMode !== 'agent_generated') {
     return res.json({
@@ -1541,10 +1559,17 @@ app.get('/api/luca/spending-summary', async (req, res) => {
 });
 
 // ── Demo profiles ──────────────────────────────────────────────────────────
-app.get('/api/demo-profiles', (req, res) => {
+app.get('/api/demo-profiles', async (req, res) => {
+  // The Sofia entry's picker display must match what resolveSofiaIdentity()
+  // shows in chat, so it is resolved here too rather than read straight off
+  // the synthetic JSON (which now holds a renamed, distinct persona at the
+  // same profileId to avoid a name collision).
+  const resolvedProfiles = await Promise.all(
+    TEST_PROFILES.map(p => resolveSofiaIdentity(p, 'test_profile', p.userId))
+  );
   res.json({
     defaultProfileId: TEST_PROFILES.find(p => p.userId === SOFIA_PROFILE_ID)?.userId || TEST_PROFILES[0]?.userId || null,
-    profiles: TEST_PROFILES.map(p => ({
+    profiles: resolvedProfiles.map(p => ({
       userId: p.userId,
       firstName: p.firstName,
       fullName: p.fullName,
@@ -1568,10 +1593,20 @@ app.get('/api/demo-profiles/:userId', (req, res) => {
 app.post('/api/nora/confirm', async (req, res) => {
   const { threadId, answer } = req.body;
   if (!threadId || !answer) return res.status(400).json({ error: 'threadId and answer required' });
+
+  // Without a tracked pending action, LangGraph treats the resume value as
+  // fresh graph input rather than an error — silently confusing behavior.
+  // Surface it clearly instead (see the stale-interrupt-shadowing note on
+  // pendingBankingThreads / runBanking above).
+  if (!pendingBankingThreads.has(threadId)) {
+    return res.status(409).json({ error: 'No pending confirmation found for this session — it may have already been resolved.' });
+  }
+
   try {
     const data = await callLucaApi('/confirm', { thread_id: threadId, answer });
     // If the graph pauses again (chained write actions), return another confirm card
     if (data.pending_confirmation) {
+      pendingBankingThreads.set(threadId, data.pending_confirmation.message);
       return res.json({
         message: '',
         cards: [{ type: 'banking_confirm', data: { message: data.pending_confirmation.message, threadId } }],
@@ -1580,6 +1615,7 @@ app.post('/api/nora/confirm', async (req, res) => {
         invokedAgents: ['banking'],
       });
     }
+    pendingBankingThreads.delete(threadId);
     res.json({
       message: data.message || '',
       cards: [],

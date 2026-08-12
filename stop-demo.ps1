@@ -1,4 +1,4 @@
-# stop-demo.ps1 — Stop all Nora demo processes and close their terminals
+# stop-demo.ps1 - Stop all Nora demo processes and close their terminals
 
 $Root    = $PSScriptRoot
 $PidFile = Join-Path $Root ".demo-pids"

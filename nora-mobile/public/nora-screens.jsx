@@ -24,8 +24,11 @@ function w(name) {
 }
 
 // ── API helper ─────────────────────────────────────────────────────────────
+// Points at the tool-calling orchestrator (chat-v2) — see
+// plans/nora-phase-2-3-tool-migration_2026-07-07.md for the migration this
+// completes. The original /api/nora/chat route has been retired.
 async function callNora({ messages, memory, sessionState, demoMode, profileId }) {
-  const res = await fetch('/api/nora/chat', {
+  const res = await fetch('/api/nora/chat-v2', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ messages, memory, sessionState, demoMode, profileId }),
@@ -90,13 +93,24 @@ function monthlyFromGoalPlan(data = {}) {
   return Math.round(Number(data.weeklyTransfer || 0) * 4.33);
 }
 
+function summarizeGoalPlanForSession(goal) {
+  const data = goal?.data || {};
+  if (!data.label) return null;
+  return {
+    label: data.label,
+    targetAmount: data.targetAmount || 0,
+    deadline: data.deadline || '',
+    monthlyTransfer: monthlyFromGoalPlan(data),
+  };
+}
+
 function bankingConfirmKey(data) {
   if (data?.confirmId) return data.confirmId;
   return `${data?.threadId || 'default'}::${data?.message || ''}`;
 }
 
 function isConfirmOnlyText(text = '') {
-  return /^(confirm|approve|start saving|confirm\s*(?:—|-|and)\s*start saving)\.?$/i.test(String(text).trim());
+  return /^(yes|yeah|yep|yup|y|ok|okay|sure|confirmed|approved|do it|send it|go ahead|confirm(?:\s*it)?|approve(?:\s*it)?|start saving|confirm\s*(?:—|-|and)\s*start saving)\.?$/i.test(String(text).trim());
 }
 
 function sanitizeSuggestedReplies(replies = [], cards = []) {
@@ -325,6 +339,9 @@ function ScreenChat({ prev, tweaks, profile, dailyBrief, setDailyBrief }) {
         lastExpenseReview: expenseReviews.length
           ? summarizeExpenseReviewForSession(expenseReviews.at(-1))
           : null,
+        lastGoalPlan: goals.length
+          ? summarizeGoalPlanForSession(goals.at(-1))
+          : null,
       };
 
       const result = await callNora({ messages: apiMessages, memory, sessionState, demoMode, profileId });
@@ -396,7 +413,7 @@ function ScreenChat({ prev, tweaks, profile, dailyBrief, setDailyBrief }) {
       console.error(err);
       setMessages(m => [...m, {
         from: 'nora',
-        text: `Something went wrong reaching the model — ${err.message}. Check Aalto VPN + API key.`,
+        text: `Something went wrong — ${err.message}. Try sending that again.`,
       }]);
     } finally {
       setTyping(false);

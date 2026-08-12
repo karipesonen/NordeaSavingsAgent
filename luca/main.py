@@ -38,7 +38,7 @@ def route_main(state: State):
         destination = "investment"
     else:
         destination = END
-    print(f"[router] main → {destination!r}  (first_line: {word!r})")
+    print(f"[router] main -> {destination!r}  (first_line: {word!r})")
     return destination
 
 

@@ -30,6 +30,40 @@ def _cap_synthesis_input(text: str, max_chars: int = MAX_SYNTH_INPUT_CHARS) -> s
         return text
     return text[:max_chars] + "\n[research output truncated before synthesis]"
 
+def _parse_synthesis_json(raw_text: str) -> dict:
+    """
+    Extract and parse the synthesizer's JSON output. Uses a forgiving
+    first-'{'-to-last-'}' extraction (the LLM sometimes wraps JSON in prose
+    or markdown fences) rather than assuming the whole cleaned string is
+    valid JSON on its own.
+    """
+    import json, re
+    clean = re.sub(r"```(?:json)?\s*", "", raw_text).strip().rstrip("`")
+    first, last = clean.find("{"), clean.rfind("}")
+    if first == -1 or last == -1:
+        raise ValueError("no JSON object found in synthesis output")
+    return json.loads(clean[first:last + 1])
+
+def _invoke_and_parse(graph, query: str) -> dict:
+    """
+    Runs the research graph and parses its synthesis output, retrying once
+    on a parse failure before giving up — LLM JSON generation occasionally
+    produces a single malformed turn (found live: a Japan trip request
+    surfaced a raw 'Expecting , delimiter' Python exception directly in the
+    user-facing card). A retry clears most of these; anything that still
+    fails after two attempts is a genuine research problem, not a JSON hiccup.
+    """
+    last_error = None
+    for attempt in range(2):
+        result = graph.invoke({"messages": [HumanMessage(content=query)]})
+        raw = result["messages"][-1].content
+        raw_text = raw if isinstance(raw, str) else str(raw)
+        try:
+            return _parse_synthesis_json(raw_text)
+        except Exception as e:
+            last_error = e
+    raise last_error
+
 # ── Pydantic models for request / response ──────────────────────────────────
 
 class ResearchRequest(BaseModel):
@@ -37,6 +71,7 @@ class ResearchRequest(BaseModel):
     duration_days: int = Field(10, description="Trip length in days")
     travelers: int = Field(1, description="Number of travelers")
     month: str = Field("", description="Preferred month, e.g. 'August'")
+    year: int | None = Field(None, description="Preferred travel year if the customer stated one, e.g. 2027")
     origin: str = Field("Helsinki", description="Departure city")
 
 class BreakdownItem(BaseModel):
@@ -154,7 +189,7 @@ _research_graph = _builder.compile()
 _cache: dict[str, ResearchResponse] = {}
 
 def _cache_key(req: ResearchRequest) -> str:
-    return f"{req.destination}|{req.duration_days}|{req.travelers}|{req.month}|{req.origin}"
+    return f"{req.destination}|{req.duration_days}|{req.travelers}|{req.month}|{req.year}|{req.origin}"
 
 # ── FastAPI app ─────────────────────────────────────────────────────────────
 
@@ -171,25 +206,26 @@ async def research(req: ResearchRequest):
     if key in _cache:
         return _cache[key]
 
+    if req.month and req.year:
+        when = f" in {req.month} {req.year}"
+    elif req.month:
+        when = f" in {req.month}"
+    elif req.year:
+        when = f" in {req.year}"
+    else:
+        when = ""
+
     query = (
         f"Research the cost of a {req.duration_days}-day trip to {req.destination} "
         f"for {req.travelers} {'person' if req.travelers == 1 else 'people'}"
-        f"{f' in {req.month}' if req.month else ''}"
+        f"{when}"
         f"{f', departing from {req.origin}' if req.origin else ''}. "
         f"Find current prices for flights, accommodation, and daily expenses."
+        f"{f' The trip is specifically for {req.month} {req.year} — use that exact year when citing pricing dates or seasonality, not the current year.' if req.month and req.year else ''}"
     )
 
     try:
-        result = _research_graph.invoke({"messages": [HumanMessage(content=query)]})
-        raw = result["messages"][-1].content
-        raw_text = raw if isinstance(raw, str) else str(raw)
-
-        # Parse the JSON from the synthesizer
-        import json, re
-        # Strip markdown fences if present
-        clean = re.sub(r"```(?:json)?\s*", "", raw_text).strip().rstrip("`")
-        data = json.loads(clean)
-
+        data = _invoke_and_parse(_research_graph, query)
         response = ResearchResponse(
             destination=req.destination,
             duration_days=req.duration_days,
@@ -200,12 +236,14 @@ async def research(req: ResearchRequest):
             summary=data.get("summary", ""),
         )
     except Exception as e:
+        # summary is user-facing — never leak the raw exception into it,
+        # only into the internal error field.
         response = ResearchResponse(
             destination=req.destination,
             duration_days=req.duration_days,
             travelers=req.travelers,
             error=str(e),
-            summary=f"Research failed: {e}",
+            summary="I couldn't put together a clean price breakdown just now — try asking again in a moment.",
         )
 
     _cache[key] = response
@@ -285,14 +323,7 @@ async def price_research(req: PriceResearchRequest):
     )
 
     try:
-        result = _price_research_graph.invoke({"messages": [HumanMessage(content=query)]})
-        raw = result["messages"][-1].content
-        raw_text = raw if isinstance(raw, str) else str(raw)
-
-        import json, re
-        clean = re.sub(r"```(?:json)?\s*", "", raw_text).strip().rstrip("`")
-        data = json.loads(clean)
-
+        data = _invoke_and_parse(_price_research_graph, query)
         response = PriceResearchResponse(
             item=req.item,
             category=req.category,
@@ -308,7 +339,7 @@ async def price_research(req: PriceResearchRequest):
             item=req.item,
             category=req.category,
             error=str(e),
-            summary=f"Research failed: {e}",
+            summary="I couldn't put together a clean price breakdown just now — try asking again in a moment.",
         )
 
     _price_cache[key] = response

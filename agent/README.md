@@ -1,5 +1,12 @@
 # Nora Main Agent
 
+> **Reference only — not runtime.** This directory was the original design harness (tool contracts,
+> memory schema, prompt drafts) and is not wired into the live demo. The actual running system is
+> `nora-mobile/` (Node/Express orchestrator + React UI, `/api/nora/chat-v2`) calling `luca/` (Python
+> FastAPI + LangGraph agents). See `plans/nora-phase-1-tool-calling_2026-07-07.md` and
+> `plans/nora-phase-2-3-tool-migration_2026-07-07.md` for how the live system's architecture was
+> unified. Kept here as design reference, not deleted, since nothing imports from it.
+
 Nora is the first concrete vertical slice of the Nordea Savings hackathon agent.
 
 ## Files

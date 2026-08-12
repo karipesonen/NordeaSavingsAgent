@@ -142,6 +142,16 @@ async def run_daily_recap_now():
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.get("/profile")
+async def profile_endpoint():
+    """Return the customer profile row from profile.csv (identity ground truth)."""
+    import db_tools as db
+    try:
+        return db.get_profile()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.get("/spending-summary")
 async def spending_summary(account_id: str = "acc_001", period: str = "latest_complete"):
     """Return deterministic spending facts from the local CSV ledger."""
